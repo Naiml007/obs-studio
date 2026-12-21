@@ -1,0 +1,94 @@
+name: Fedora 45 RPM Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build-rpm:
+    name: Build Fedora 45 RPM
+    runs-on: ubuntu-26.04
+    container:
+      image: fedora:45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            cmake gcc gcc-c++ ninja-build ccache curl git jq pkgconf-pkg-config rpm-build dnf5-plugins
+          dnf config-manager setopt fedora-source.enabled=1 updates-source.enabled=1
+          dnf builddep -y obs-studio
+
+      - name: Prepare CEF and VST3 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p .deps
+
+          read -r version base_url hash revision < <(
+            jq -r '
+              .configurePresets[]
+              | select(.name == "dependencies")
+              | .vendor["obsproject.com/obs-studio"].dependencies.cef
+              | [.version, .baseUrl, .hashes["ubuntu-x86_64"], .revision["ubuntu-x86_64"]]
+              | @tsv
+            ' CMakePresets.json
+          )
+          cef_archive="cef_binary_${version}_linux_x86_64_v${revision}.tar.xz"
+          cef_dir=".deps/cef_binary_${version}_linux_x86_64"
+          curl --fail --location --silent --show-error \
+            "${base_url}/${cef_archive}" --output ".deps/${cef_archive}"
+          echo "${hash}  .deps/${cef_archive}" | sha256sum --check
+          mkdir -p "${cef_dir}"
+          tar --extract --xz --file ".deps/${cef_archive}" --directory "${cef_dir}" --strip-components=1
+
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/steinbergmedia/vst3sdk.git .deps/vst3sdk
+          git -C .deps/vst3sdk sparse-checkout set base pluginterfaces public.sdk LICENSE.txt
+          git -C .deps/vst3sdk checkout 9fad9770f2ae8542ab1a548a68c1ad1ac690abe0
+          git -C .deps/vst3sdk submodule update --init --recursive base pluginterfaces public.sdk
+
+      - name: Configure and build RPM
+        run: |
+          cmake --preset ubuntu-ci \
+            -DCPACK_GENERATOR=RPM \
+            -DCMAKE_INSTALL_LIBDIR=lib64 \
+            -DENABLE_BROWSER=ON \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/.deps" \
+            -DCEF_ROOT_DIR="$GITHUB_WORKSPACE/.deps/cef_binary_7871_linux_x86_64"
+          cmake --build build_ubuntu --parallel "$(nproc)"
+          cmake --build build_ubuntu --target package
+          test -n "$(find build_ubuntu -maxdepth 1 -type f -name '*.rpm' -print -quit)"
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fedora-45-rpm
+          path: build_ubuntu/*.rpm
+          if-no-files-found: error
+
+  publish-release:
+    name: Attach RPM to Release
+    needs: build-rpm
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fedora-45-rpm
+
+      - name: Upload RPM to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" ./*.rpm --clobber
